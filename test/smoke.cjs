@@ -1,8 +1,10 @@
-const { app, BrowserWindow, dialog } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, safeStorage } = require('electron');
 const assert = require('node:assert/strict');
 const { pathToFileURL } = require('node:url');
-const { resolve } = require('node:path');
-const { readFileSync, writeFileSync } = require('node:fs');
+const { join, resolve } = require('node:path');
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { X509Certificate } = require('node:crypto');
 const { createServer } = require('node:net');
 const { get } = require('node:https');
 const { once } = require('node:events');
@@ -19,12 +21,16 @@ const eventually = async (fn, message) => {
   throw new Error(message);
 };
 
-async function verifyLan(hostJS, address, certPath, keyPath) {
+async function verifyLan(hostJS, address) {
   const blocker = createServer();
-  const originalDialog = dialog.showOpenDialog;
-  dialog.showOpenDialog = async (_window, options) => ({ canceled: false, filePaths: [options.title.includes('证书') ? certPath : keyPath] });
+  const originalDialog = dialog.showSaveDialog;
+  const originalCopy = clipboard.writeText;
+  const exported = join(app.getPath('userData'), 'exported.cer');
+  let copied;
+  dialog.showSaveDialog = async () => ({ canceled: false, filePath: exported });
+  clipboard.writeText = (url) => { copied = url; };
   try {
-    blocker.listen(0, address);
+    blocker.listen(Number(process.env.LAN_SMOKE_PORT || 0), address);
     await once(blocker, 'listening');
     const port = blocker.address().port;
     const state = () => hostJS("window.remoteConsole.action('state')");
@@ -33,26 +39,35 @@ async function verifyLan(hostJS, address, certPath, keyPath) {
     const click = (name) => hostJS("document.getElementById(" + JSON.stringify(name) + ").click()");
     await hostJS("document.getElementById('lan-address').value = " + JSON.stringify(address));
     await changePort(port);
-    await click('lan-cert');
-    await eventually(() => hostJS("document.getElementById('lan-cert-name').textContent !== '未选择'"), 'certificate selection not shown');
-    await click('lan-key');
-    await eventually(() => hostJS("!document.getElementById('lan-enable').disabled"), 'LAN enable button did not become available');
+    assert.equal(await hostJS("document.getElementById('lan-enable').disabled"), false, 'LAN must not require manual certificate selection');
     await click('lan-enable');
     await eventually(() => hostJS("document.getElementById('lan-result').textContent.includes('端口已被占用')"), 'bind failure not reported');
     assert.equal((await state()).origin, initial.origin);
     await new Promise((resolveClose) => blocker.close(resolveClose));
     await click('lan-enable');
     await eventually(() => hostJS("!document.getElementById('lan-active').hidden"), 'LAN active state not shown');
-    const origin = 'https://' + address + ':' + port;
+    const origin = new URL('https://' + address + ':' + port).origin;
     assert.equal((await state()).origin, origin);
-    const ca = readFileSync(certPath);
-    const fetchStatus = () => new Promise((resolveStatus, reject) => {
-      const request = get(origin, { ca, agent: false }, (response) => { response.resume(); resolveStatus(response.statusCode); });
+    await click('lan-export');
+    await eventually(() => hostJS("document.getElementById('lan-result').textContent.includes('已导出')"), 'certificate export not completed');
+    const root = new X509Certificate(readFileSync(exported));
+    assert.ok(root.ca);
+    assert.equal(await hostJS("document.getElementById('lan-fingerprint').textContent"), root.fingerprint256);
+    const { cert, key } = JSON.parse(readFileSync(join(app.getPath('userData'), 'lan-identity', 'identity.json'), 'utf8'));
+    assert.equal(new X509Certificate(cert).fingerprint256, root.fingerprint256);
+    assert.match(safeStorage.decryptString(Buffer.from(key, 'base64')), /^-----BEGIN RSA PRIVATE KEY-----/);
+    const ca = root.toString();
+    const fetchStatus = (trust = ca) => new Promise((resolveStatus, reject) => {
+      const request = get(origin, { ca: trust, agent: false }, (response) => { response.resume(); resolveStatus(response.statusCode); });
       request.on('error', reject);
       request.setTimeout(2000, () => request.destroy(new Error('TLS probe timed out')));
     });
+    await assert.rejects(() => fetchStatus(null), /certificate/i);
     assert.equal(await fetchStatus(), 200);
-    const { url } = await hostJS("window.remoteConsole.action('invite')");
+    await click('invite');
+    await eventually(() => hostJS("!document.getElementById('invitation').hidden"), 'invite UI not shown');
+    await click('copy');
+    const url = await eventually(() => copied, 'copy button did not provide a pairing link');
     assert.equal(new URL(url).origin, origin);
     assert.match((await hostJS("window.remoteConsole.action('lan-disable')")).error, /撤销邀请/);
     const peer = new WebSocket(origin.replace(/^https/, 'wss') + '/signal', { ca, origin, handshakeTimeout: 2000 });
@@ -67,10 +82,16 @@ async function verifyLan(hostJS, address, certPath, keyPath) {
     await eventually(async () => !(await state()).network, 'failed to return to loopback');
     assert.match((await state()).origin, /^http:\/\/127\.0\.0\.1:/);
     await assert.rejects(fetchStatus, { code: 'ECONNREFUSED' });
-    console.log('LAN: IP/certificate UI, port conflict rollback, HTTPS/WSS pairing, and listener teardown passed');
+    await click('lan-enable');
+    await eventually(async () => (await state()).network, 'failed to re-enable LAN');
+    assert.equal(await fetchStatus(), 200);
+    await click('lan-disable');
+    await eventually(async () => !(await state()).network, 'failed to return to loopback again');
+    console.log('LAN: automatic certificate/export/reuse, copied invite, port conflict rollback, HTTPS/WSS pairing, and listener teardown passed');
   } finally {
     if (blocker.listening) blocker.close();
-    dialog.showOpenDialog = originalDialog;
+    dialog.showSaveDialog = originalDialog;
+    clipboard.writeText = originalCopy;
   }
 }
 
@@ -87,8 +108,7 @@ async function run() {
   await eventually(() => hostJS("document.getElementById('status').textContent.includes('还未共享桌面')"), 'host not ready');
   await hostJS("document.getElementById('lan-panel').open = true");
   await eventually(() => hostJS("document.getElementById('lan-address').options[0].text !== '正在读取地址…'"), 'LAN IP options not loaded');
-  assert.equal(await hostJS("document.getElementById('lan-enable').disabled"), true);
-  if (process.env.LAN_SMOKE_ADDRESS) await verifyLan(hostJS, process.env.LAN_SMOKE_ADDRESS, process.env.LAN_SMOKE_CERT, process.env.LAN_SMOKE_KEY);
+  if (process.env.LAN_SMOKE_ADDRESS) await verifyLan(hostJS, process.env.LAN_SMOKE_ADDRESS);
   await hostJS("document.getElementById('lan-panel').open = false");
   if (process.env.PREVIEW_PNG) writeFileSync(process.env.PREVIEW_PNG, (await host.webContents.capturePage()).toPNG());
   for (const mode of ['view', 'control']) {
@@ -115,4 +135,7 @@ async function run() {
   }
 }
 
+const profile = mkdtempSync(join(tmpdir(), 'cindy-remote-smoke-'));
+app.setPath('userData', profile);
+app.once('quit', () => { try { rmSync(profile, { recursive: true, force: true }); } catch {} });
 run().then(() => app.quit(), (error) => { console.error(error); app.exit(1); });

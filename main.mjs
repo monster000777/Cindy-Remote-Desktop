@@ -1,18 +1,21 @@
-import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, powerMonitor, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, powerMonitor, safeStorage, screen, shell } from 'electron';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { createSession } from './lib/session.mjs';
 import { lanAddresses, lanSettings, send, settings, startBroker } from './lib/broker.mjs';
 import { inputLine } from './lib/input.mjs';
+import { issueLanCertificate } from './lib/lan-certificates.mjs';
 
 const ui = (file) => fileURLToPath(new URL('./ui/' + file, import.meta.url));
 const native = app.isPackaged ? join(process.resourcesPath, 'InputBridge.exe') : fileURLToPath(new URL('./native/bin/InputBridge.exe', import.meta.url));
 let host, capture, bridge, broker, inviteUrl, screensLocked, answered;
 let switchingListener = false;
-const lanFiles = {};
+let managedLan;
+const issueCertificate = (address) => issueLanCertificate(join(app.getPath('userData'), 'lan-identity'), address, safeStorage);
 let rateStart = 0, inputCount = 0;
 const labels = { expired: '已过期，请生成新的配对链接', disconnected: '对方已断开', stopped: '已停止共享', locked: '屏幕锁定或系统休眠，已停止共享', display: '显示器发生变化，已停止共享', failed: '画面或输入连接失败，请重试' };
 
@@ -39,7 +42,7 @@ const session = createSession({
 });
 
 function snapshot(state) {
-  return { phase: state.phase, until: state.until, address: state.address, mode: state.mode, message: labels[state.reason], network: broker && broker.address !== '127.0.0.1', origin: broker?.origin, inputAvailable: existsSync(native) };
+  return { phase: state.phase, until: state.until, address: state.address, mode: state.mode, message: labels[state.reason], network: broker && broker.address !== '127.0.0.1', origin: broker?.origin, rootFingerprint: managedLan?.root.fingerprint256, inputAvailable: existsSync(native) };
 }
 
 function listen(config) {
@@ -55,18 +58,33 @@ async function switchNetwork(enable, choices) {
   if ((broker.address !== '127.0.0.1') === enable) return { state: snapshot(session.read()) };
   switchingListener = true;
   try {
-    const next = await listen(enable ? lanSettings(choices ?? {}, lanFiles) : settings({}));
+    const config = enable ? lanSettings(choices ?? {}) : settings({});
+    const identity = enable ? await issueCertificate(config.address) : null;
+    const next = await listen(identity ? { ...config, tls: identity.tls } : config);
     if (!broker || !host || host.isDestroyed()) { next.close(); return null; }
     const previous = broker;
     broker = next;
+    managedLan = identity && { root: identity.root, renewAt: identity.renewAt };
     previous.close();
     return { state: snapshot(session.read()) };
   } catch (error) {
     if (error.code === 'EADDRINUSE') return { error: '该端口已被占用，请换一个端口。' };
     if (error.code === 'EADDRNOTAVAIL') return { error: '此 IP 已不可用，请重新打开设置并选择可用地址。' };
     if (error.code === 'EACCES') return { error: '系统不允许监听该端口。' };
-    if (error.code?.startsWith('ERR_')) return { error: '无法加载证书和私钥，请确认两者匹配，且为可直接读取的 PEM 文件。' };
+    if (error.code?.startsWith('ERR_')) return { error: '无法载入自动签发的局域网证书。' };
     return { error: error.message };
+  } finally { switchingListener = false; }
+}
+
+async function refreshLanCertificate() {
+  const current = broker;
+  switchingListener = true;
+  try {
+    const identity = await issueCertificate(current.address);
+    if (broker !== current) return;
+    if (identity.root.fingerprint256 !== managedLan.root.fingerprint256) throw Error('局域网根证书已变化，请重新启用局域网模式并核对信任。');
+    current.replaceTls(identity.tls);
+    managedLan.renewAt = identity.renewAt;
   } finally { switchingListener = false; }
 }
 
@@ -124,23 +142,26 @@ ipcMain.handle('console:action', async (event, action, choices) => {
   switch (action) {
     case 'state': return snapshot(state);
     case 'lan-addresses': return lanAddresses();
-    case 'lan-cert':
-    case 'lan-key': {
-      const cert = action === 'lan-cert';
-      const result = await dialog.showOpenDialog(host, {
-        title: cert ? '选择 HTTPS 证书（PEM）' : '选择 HTTPS 私钥（PEM）',
-        properties: ['openFile'],
-        filters: [{ name: cert ? '证书文件' : '私钥文件', extensions: cert ? ['pem', 'crt', 'cer'] : ['pem', 'key'] }],
+    case 'lan-export': {
+      if (!managedLan || switchingListener) return false;
+      const { root } = managedLan;
+      const result = await dialog.showSaveDialog(host, {
+        title: '导出局域网根证书（不含私钥）',
+        defaultPath: 'Cindy-Remote-LAN.cer',
+        filters: [{ name: '根证书', extensions: ['cer'] }],
       });
-      const path = result.canceled ? null : result.filePaths[0];
-      if (!path) return null;
-      lanFiles[cert ? 'cert' : 'key'] = path;
-      return basename(path);
+      if (result.canceled || !result.filePath) return false;
+      await writeFile(result.filePath, root.raw);
+      return true;
     }
     case 'lan-enable': return switchNetwork(true, choices);
     case 'lan-disable': return switchNetwork(false);
     case 'invite': {
       if (switchingListener || screensLocked || state.phase === 'pending' || state.phase === 'active') return null;
+      if (managedLan && Date.now() >= managedLan.renewAt) {
+        try { await refreshLanCertificate(); } catch (error) { return { error: error.message }; }
+        if (!broker || screensLocked || session.read() !== state) return null;
+      }
       const token = session.invite();
       const url = broker.origin + '/#' + token;
       const qr = await QRCode.toDataURL(url, { width: 232, margin: 2 });

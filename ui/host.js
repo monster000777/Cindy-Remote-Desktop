@@ -3,7 +3,6 @@ const byId = (id) => document.getElementById(id);
 let snapshot = { phase: 'loading' };
 let link;
 let lanBusy = false;
-const lanFiles = { cert: false, key: false };
 
 function renderLan() {
   const idle = snapshot.phase === 'idle';
@@ -12,10 +11,11 @@ function renderLan() {
   byId('lan-config').hidden = !!snapshot.network;
   byId('lan-active').hidden = !snapshot.network;
   byId('lan-blocked').hidden = idle || snapshot.phase === 'loading';
-  byId('lan-enable').disabled = lanBusy || !idle || !address.value || !port.validity.valid || !port.value || !lanFiles.cert || !lanFiles.key;
+  byId('lan-enable').disabled = lanBusy || !idle || !address.value || !port.validity.valid || !port.value;
   byId('lan-disable').disabled = lanBusy || !idle;
-  byId('lan-cert').disabled = lanBusy;
-  byId('lan-key').disabled = lanBusy;
+  byId('lan-trust').hidden = !snapshot.rootFingerprint;
+  byId('lan-fingerprint').textContent = snapshot.rootFingerprint || '';
+  byId('lan-export').disabled = lanBusy;
   byId('invite').disabled = lanBusy;
 }
 
@@ -28,7 +28,7 @@ function render(state) {
   if (!state) return;
   snapshot = state;
   if (state.phase !== 'invite') link = null;
-  byId('network').textContent = state.network ? '局域网 HTTPS · ' + state.origin : '本机预览 · 用本机浏览器体验；手机目前无法连入';
+  byId('network').textContent = state.network ? '局域网 HTTPS · ' + state.origin : '本机预览 · 只有本机浏览器可以连接';
   byId('status').textContent = { idle: '还未共享桌面', invite: '等待连接', pending: '有设备请求连接', active: state.mode === 'control' ? '正在共享 · 可操作' : '正在共享 · 仅观看' }[state.phase];
   byId('description').textContent = state.message || ({ idle: '生成一个两分钟内有效的链接。只有你批准后，对方才能看到主屏幕。', invite: '链接仅可使用一次。请不要转发给不认识的人。', pending: '来自 ' + (state.address || '未知地址') + '。请选择要授予的权限。', active: '对方正在连接或观看主屏幕。你可以随时停止。' })[state.phase];
   byId('invite').hidden = !['idle', 'invite'].includes(state.phase);
@@ -38,6 +38,7 @@ function render(state) {
   byId('control').disabled = !state.inputAvailable;
   byId('stop').hidden = !['invite', 'pending', 'active'].includes(state.phase);
   byId('invitation').hidden = state.phase !== 'invite' || !link;
+  byId('lan-link-hint').hidden = !state.network;
   if (link) byId('qr').src = link.qr;
   renderLan();
 }
@@ -57,17 +58,12 @@ byId('lan-panel').addEventListener('toggle', async (event) => {
   renderLan();
 });
 for (const id of ['lan-address', 'lan-port']) byId(id).addEventListener('input', renderLan);
-for (const type of ['cert', 'key']) byId('lan-' + type).addEventListener('click', async () => {
+byId('lan-export').addEventListener('click', async () => {
   lanBusy = true;
   renderLan();
   try {
-    const name = await api.action('lan-' + type);
-    if (name) {
-      lanFiles[type] = true;
-      byId('lan-' + type + '-name').textContent = name;
-      lanResult('');
-    }
-  } catch { lanResult('无法打开文件选择窗口。'); }
+    if (await api.action('lan-export')) lanResult('已导出根证书，不含私钥。请核对指纹后再信任。');
+  } catch { lanResult('无法导出根证书。'); }
   finally { lanBusy = false; renderLan(); }
 });
 for (const action of ['lan-enable', 'lan-disable']) byId(action).addEventListener('click', async () => {
@@ -81,7 +77,12 @@ for (const action of ['lan-enable', 'lan-disable']) byId(action).addEventListene
   finally { lanBusy = false; renderLan(); }
 });
 byId('invite').addEventListener('click', async () => {
-  try { link = await api.action('invite'); render(snapshot); } catch { byId('description').textContent = '无法生成配对链接'; }
+  try {
+    const result = await api.action('invite');
+    if (result?.error) { byId('description').textContent = result.error; return; }
+    link = result;
+    render(snapshot);
+  } catch { byId('description').textContent = '无法生成配对链接'; }
 });
 for (const name of ['preview', 'copy', 'view', 'control', 'stop']) byId(name).addEventListener('click', async () => {
   try { await api.action(name); if (name === 'copy') byId('description').textContent = '链接已复制，转发前请确认对方身份。'; }

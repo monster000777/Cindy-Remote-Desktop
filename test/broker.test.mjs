@@ -24,18 +24,17 @@ test('LAN choices expose only distinct non-internal private IPv4 addresses', () 
   assert.deepEqual(lanAddresses({}), []);
 });
 
-test('LAN settings reject unknown IPs, invalid ports and absent PEM files', () => {
+test('LAN settings reject unknown IPs and invalid ports before obtaining a certificate', () => {
   const address = '10.1.2.3';
   const addresses = [{ address, name: 'Ethernet' }];
   const options = { address, port: 8443 };
   for (const other of ['', '127.0.0.1', '0.0.0.0', '10.1.2.4']) {
-    assert.throws(() => lanSettings({ ...options, address: other }, {}, addresses), /IPv4/);
+    assert.throws(() => lanSettings({ ...options, address: other }, addresses), /IPv4/);
   }
   for (const port of [0, -1, 65536, NaN, 8443.5, '8443', undefined]) {
-    assert.throws(() => lanSettings({ ...options, port }, {}, addresses), /端口/);
+    assert.throws(() => lanSettings({ ...options, port }, addresses), /端口/);
   }
-  assert.throws(() => lanSettings(options, { cert: 'certificate.pem' }, addresses), /请选择/);
-  assert.throws(() => lanSettings(options, { cert: import.meta.filename, key: import.meta.filename }, addresses), /PEM/);
+  assert.deepEqual(lanSettings(options, addresses), options);
 });
 
 test('real HTTP and WebSocket: wrong origin, approval, and unused invitation replay', { timeout: 6000 }, async (context) => {
