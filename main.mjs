@@ -9,10 +9,12 @@ import { createSession } from './lib/session.mjs';
 import { lanAddresses, lanSettings, send, settings, startBroker } from './lib/broker.mjs';
 import { inputLine } from './lib/input.mjs';
 import { issueLanCertificate } from './lib/lan-certificates.mjs';
+import { lanOffer } from './lib/lan-ice.mjs';
 
 const ui = (file) => fileURLToPath(new URL('./ui/' + file, import.meta.url));
 const native = app.isPackaged ? join(process.resourcesPath, 'InputBridge.exe') : fileURLToPath(new URL('./native/bin/InputBridge.exe', import.meta.url));
 let host, capture, bridge, broker, inviteUrl, screensLocked, answered;
+let directLanCapture = false;
 let switchingListener = false;
 let managedLan;
 const issueCertificate = (address) => issueLanCertificate(join(app.getPath('userData'), 'lan-identity'), address, safeStorage);
@@ -110,10 +112,12 @@ function startBridge() {
   child.stdin.on('error', failed);
 }
 
-async function startCapture(active) {
+async function startCapture(active, directLan = broker.address !== '127.0.0.1') {
   const { win, loaded } = guardedWindow({ show: false, webPreferences: { partition: 'capture-' + crypto.randomUUID(), backgroundThrottling: false } }, 'capture.html');
   capture = win;
+  directLanCapture = directLan;
   const contents = win.webContents;
+  if (directLan) contents.setWebRTCIPHandlingPolicy('default_public_and_private_interfaces');
   const authorized = (owner) => owner === contents && capture === win && session.permits(active.peer);
   contents.on('render-process-gone', () => { if (capture === win) session.end('failed'); });
   contents.session.setPermissionCheckHandler((owner, permission, _origin, details) =>
@@ -192,7 +196,16 @@ ipcMain.on('capture:event', (event, msg) => {
   const current = session.read();
   if (!session.permits(current.peer)) return;
   if (msg.type === 'failed') return session.end('failed');
-  if (msg.type === 'offer' && typeof msg.sdp === 'string' && msg.sdp.length < 90_000) return send(current.peer, { type: 'offer', mode: current.mode, sdp: msg.sdp });
+  if (msg.type === 'offer' && typeof msg.sdp === 'string' && msg.sdp.length < 90_000) {
+    const sdp = directLanCapture ? lanOffer(msg.sdp, broker.address) : msg.sdp;
+    if (!sdp) {
+      const previous = capture;
+      void startCapture(current, false).catch(() => session.end('failed'));
+      previous.destroy();
+      return;
+    }
+    return send(current.peer, { type: 'offer', mode: current.mode, sdp });
+  }
   if (msg.type !== 'input' || !bridge || !answered || !session.permits(current.peer, true)) return;
   const now = Date.now();
   if (now - rateStart >= 1000) { rateStart = now; inputCount = 0; }

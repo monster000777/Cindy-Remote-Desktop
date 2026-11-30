@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, safeStorage } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, safeStorage, session } = require('electron');
 const assert = require('node:assert/strict');
 const { pathToFileURL } = require('node:url');
 const { join, resolve } = require('node:path');
@@ -11,8 +11,8 @@ const { once } = require('node:events');
 const WebSocket = require('ws');
 const { setTimeout: pause } = require('node:timers/promises');
 
-const eventually = async (fn, message) => {
-  const until = Date.now() + 14000;
+const eventually = async (fn, message, timeout = 14000) => {
+  const until = Date.now() + timeout;
   while (Date.now() < until) {
     const result = await fn();
     if (result) return result;
@@ -20,6 +20,65 @@ const eventually = async (fn, message) => {
   }
   throw new Error(message);
 };
+
+function observeLanCandidates(selectedAddress, blockMdns) {
+  const rewrite = (sdp, retained) => sdp.replace(/^(a=candidate:\S+ +[0-9]+ +\S+ +[0-9]+ +)(\S+)/gm,
+    (_line, prefix, address) => prefix + (address === retained ? address : crypto.randomUUID() + '.local'));
+  const setRemote = RTCPeerConnection.prototype.setRemoteDescription;
+  RTCPeerConnection.prototype.setRemoteDescription = function (description) {
+    window.remoteOffer = description.sdp;
+    if (!blockMdns) return setRemote.call(this, description);
+    return setRemote.call(this, { type: description.type, sdp: rewrite(description.sdp, selectedAddress) });
+  };
+  const send = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) {
+    if (!blockMdns) return send.call(this, data);
+    const message = JSON.parse(data);
+    if (message.type !== 'answer') return send.call(this, data);
+    message.sdp = rewrite(message.sdp);
+    window.maskedAnswer = /^a=candidate:.* \S+\.local /m.test(message.sdp);
+    return send.call(this, JSON.stringify(message));
+  };
+}
+
+async function verifyLanVideo(hostJS, origin, address, certificate, mode, expectFallback) {
+  const browserSession = session.fromPartition('lan-viewer-' + mode);
+  browserSession.setCertificateVerifyProc((request, callback) => {
+    callback(request.hostname === address && new X509Certificate(request.certificate.data).fingerprint256 === certificate ? 0 : -3);
+  });
+  const viewer = new BrowserWindow({ show: false, webPreferences: { session: browserSession, backgroundThrottling: false, sandbox: true } });
+  try {
+    const { url } = await hostJS("window.remoteConsole.action('invite')");
+    assert.equal(new URL(url).origin, origin);
+    await viewer.loadURL(url);
+    const browserJS = (source) => viewer.webContents.executeJavaScript(source);
+    await browserJS('(' + observeLanCandidates.toString() + ')(' + JSON.stringify(address) + ', ' + !expectFallback + ')');
+    const status = () => browserJS("document.getElementById('status').textContent");
+    await eventually(async () => (await status()).includes('等待被控电脑批准'), 'LAN viewer did not reach pending');
+    assert.equal(await browserJS("document.querySelector('video').srcObject === null"), true);
+    await hostJS("window.remoteConsole.action(" + JSON.stringify(mode) + ")");
+    const dimensions = await eventually(async () => {
+      const label = await status();
+      if (!label.includes('等待') && !label.includes('正在连接') && !label.includes('已连接')) throw Error('LAN ' + mode + ': ' + label);
+      return browserJS("document.querySelector('video').videoWidth > 0 && document.querySelector('video').videoWidth + 'x' + document.querySelector('video').videoHeight");
+    }, 'LAN did not decode video without mDNS', 18000);
+    if (!expectFallback) assert.equal(await browserJS('window.maskedAnswer'), true, 'LAN viewer did not send masked answer');
+    await eventually(() => browserJS("document.getElementById('text-form').hidden === " + (mode === 'view')), 'LAN input channel not in expected state');
+    const candidates = (await browserJS('window.remoteOffer')).match(/^a=candidate:.*$/gm);
+    assert.ok(candidates?.length);
+    const hosts = candidates.map((line) => line.split(/\s+/)[4]);
+    if (expectFallback) assert.ok(hosts.some((host) => host.endsWith('.local')), 'LAN offer did not fall back to mDNS');
+    else assert.ok(hosts.every((host) => host === address), 'LAN offer advertised another address');
+    console.log('LAN ' + mode + ': video ' + dimensions + ' and correct input state ' + (expectFallback ? 'with mDNS fallback' : 'without mDNS'));
+    await hostJS("window.remoteConsole.action('stop')");
+    await eventually(() => browserJS("document.querySelector('video').srcObject === null"), 'LAN video persisted after revocation');
+  } catch (error) {
+    console.error(await viewer.webContents.executeJavaScript('({status: document.querySelector("#status")?.textContent, candidateCount: window.remoteOffer?.match(/^a=candidate:/gm)?.length, maskedAnswer: window.maskedAnswer})'));
+    throw error;
+  } finally {
+    viewer.destroy();
+  }
+}
 
 async function verifyLan(hostJS, address) {
   const blocker = createServer();
@@ -57,8 +116,13 @@ async function verifyLan(hostJS, address) {
     assert.equal(new X509Certificate(cert).fingerprint256, root.fingerprint256);
     assert.match(safeStorage.decryptString(Buffer.from(key, 'base64')), /^-----BEGIN RSA PRIVATE KEY-----/);
     const ca = root.toString();
+    let serverFingerprint;
     const fetchStatus = (trust = ca) => new Promise((resolveStatus, reject) => {
-      const request = get(origin, { ca: trust, agent: false }, (response) => { response.resume(); resolveStatus(response.statusCode); });
+      const request = get(origin, { ca: trust, agent: false }, (response) => {
+        serverFingerprint = response.socket.getPeerCertificate().fingerprint256;
+        response.resume();
+        resolveStatus(response.statusCode);
+      });
       request.on('error', reject);
       request.setTimeout(2000, () => request.destroy(new Error('TLS probe timed out')));
     });
@@ -85,6 +149,7 @@ async function verifyLan(hostJS, address) {
     await click('lan-enable');
     await eventually(async () => (await state()).network, 'failed to re-enable LAN');
     assert.equal(await fetchStatus(), 200);
+    for (const mode of ['view', 'control']) await verifyLanVideo(hostJS, origin, address, serverFingerprint, mode, process.env.LAN_SMOKE_EXPECT_MDNS === '1');
     await click('lan-disable');
     await eventually(async () => !(await state()).network, 'failed to return to loopback again');
     console.log('LAN: automatic certificate/export/reuse, copied invite, port conflict rollback, HTTPS/WSS pairing, and listener teardown passed');
