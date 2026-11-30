@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { constrainView, fitFrame, screenPoint, zoomView } from '../ui/viewer-controls.js';
+import { constrainView, cursorPoint, fitFrame, moveCursor, screenPoint, zoomView } from '../ui/viewer-controls.js';
 
 const fitted = { zoom: 1, x: 0, y: 0 };
 const phone = fitFrame({ left: 8, top: 60, width: 320, height: 580 }, 1920, 1080);
@@ -33,4 +33,16 @@ test('zoom limits, panning bounds and the reset hold after the viewport changes'
   const landscape = fitFrame({ left: 0, top: 0, width: 800, height: 300 }, 1920, 1080);
   assert.deepEqual(constrainView(landscape, max), { zoom: 5, x: 640, y: -160 });
   assert.deepEqual(zoomView(landscape, max, 1), fitted);
+});
+
+test('touchpad applies deltas to the cursor and not the position of the finger', () => {
+  const position = { x: .25, y: .5 }, from = { x: 300, y: 700 };
+  const moved = moveCursor(phone, fitted, position, from, { x: 332, y: 718 });
+  assert.deepEqual(moved, { x: .35, y: .6 });
+  assert.deepEqual(moveCursor(phone, fitted, moved, from, { x: 900, y: -500 }), { x: 1, y: 0 });
+  const zoomed = { zoom: 2, x: -40, y: 0 };
+  const before = cursorPoint(phone, zoomed, position);
+  const after = cursorPoint(phone, zoomed, moveCursor(phone, zoomed, position, from, { x: 364, y: 736 }));
+  assert.ok(Math.abs(after.x - before.x - 64) < 1e-8);
+  assert.ok(Math.abs(after.y - before.y - 36) < 1e-8);
 });

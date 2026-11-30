@@ -96,10 +96,15 @@ async function verifyViewerControls(contents, mode) {
     assert.deepEqual(await events(), [], 'pinch must not send remote input');
 
     const tap = async () => { await touch('touchStart', finger(0, 0, 0)); await touch('touchEnd'); };
+    if (mode === 'control') {
+      assert.equal(await browserJS('document.getElementById("trackpad")?.hidden'), false, 'viewer has no touchpad mode');
+    }
     if (mode === 'view') {
       await tap();
       await click('keyboard');
       await click('right-click');
+      await click('trackpad');
+      assert.equal(await browserJS('document.getElementById("pad-controls").hidden'), true);
       assert.deepEqual(await events(), [], 'view-only must not send remote input');
       assert.equal(await browserJS('document.getElementById("text-form").hidden'), true);
       return;
@@ -145,6 +150,62 @@ async function verifyViewerControls(contents, mode) {
     assert.deepEqual(await events(), [{ kind: 'text', text: '中文' }, { kind: 'key', code: 'Enter' }]);
     await click('keyboard');
     assert.equal(await browserJS('document.getElementById("text-form").hidden'), true);
+
+    const marker = () => browserJS('document.getElementById("pad-cursor").getBoundingClientRect().toJSON()');
+    const centerOf = (selector) => browserJS('(() => { const box = document.querySelector(' + JSON.stringify(selector) +
+      ').getBoundingClientRect(); return { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) }; })()');
+    await click('trackpad');
+    assert.equal(await browserJS('document.getElementById("pad-controls").hidden'), false);
+    const origin = await marker();
+    await tap();
+    assert.deepEqual(await events(), [], 'touchpad tap must not click or teleport the cursor');
+    const slide = async (leftButton) => {
+      const fingers = leftButton ? [leftButton] : [];
+      await touch('touchStart', ...fingers, finger(0, -80, -100));
+      await touch('touchMove', ...fingers, finger(0, -40, -80));
+      if (!leftButton) await touch('touchEnd');
+    };
+    await slide();
+    const cursor = await marker();
+    assert.ok(Math.abs(cursor.x - origin.x - 40) < 1 && Math.abs(cursor.y - origin.y - 20) < 1);
+    const moved = await events();
+    assert.ok(moved.length > 0 && moved.every((item) => item.kind === 'move'));
+    const position = moved.at(-1);
+    assert.ok(position.x > .5 && position.y > .5);
+
+    const left = { id: 1, ...await centerOf('[data-mouse="0"]') };
+    const right = { id: 1, ...await centerOf('[data-mouse="2"]') };
+    await touch('touchStart', right);
+    await touch('touchEnd');
+    const rightClick = await events();
+    assert.deepEqual(rightClick, [{ ...position, kind: 'down', button: 2 }, { ...position, kind: 'up', button: 2 }]);
+    await touch('touchStart', left);
+    await slide(left);
+    await touch('touchEnd');
+    const drag = await events();
+    assert.equal(drag[0].kind, 'down');
+    assert.equal(drag[0].button, 0);
+    assert.ok(drag.some((event) => event.kind === 'move' && event.x > drag[0].x));
+    assert.equal(drag.at(-1).kind, 'up');
+    assert.ok(drag.at(-1).x > drag[0].x);
+    await touch('touchStart', left);
+    await touch('touchCancel');
+    assert.deepEqual(kinds(await events()), ['down', 'release']);
+    await touch('touchStart', { id: 0, ...await centerOf('[data-wheel="-120"]') });
+    await touch('touchEnd');
+    const wheel = await events();
+    assert.deepEqual(kinds(wheel), ['move', 'wheel']);
+    assert.equal(wheel[0].x, drag.at(-1).x);
+    assert.equal(wheel[1].delta, -120);
+
+    await protocol.sendCommand('Emulation.setDeviceMetricsOverride', { width: 700, height: 360, deviceScaleFactor: 2, mobile: true });
+    await eventually(() => browserJS('innerWidth === 700'), 'landscape viewport not applied');
+    for (const selector of ['[data-mouse="0"]', '[data-mouse="2"]', '[data-wheel="120"]']) {
+      const bounds = await centerOf(selector);
+      assert.ok(bounds.x > 0 && bounds.x < 700 && bounds.y > 0 && bounds.y < 360);
+    }
+    await click('trackpad');
+    assert.equal(await browserJS('document.getElementById("pad-controls").hidden'), true);
   } finally {
     protocol.detach();
   }
@@ -232,6 +293,7 @@ async function verifyLanVideo(hostJS, origin, address, certificate, mode, expect
     await eventually(() => browserJS("document.querySelector('video').srcObject === null"), 'LAN video persisted after revocation');
     assert.equal(await playVisible(), false);
     assert.equal(await browserJS("document.getElementById('view-tools').hidden"), true);
+    assert.equal(await browserJS("document.getElementById('pad-controls').hidden"), true);
   } catch (error) {
     console.error(await viewer.webContents.executeJavaScript('({status: document.querySelector("#status")?.textContent, candidateCount: window.remoteOffer?.match(/^a=candidate:/gm)?.length, maskedAnswer: window.maskedAnswer})'));
     throw error;

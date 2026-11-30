@@ -1,13 +1,26 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="stylesheet" href="/style.css"><script type="module" src="/viewer.js"></script><title>Cindy 远程桌面 · 控制页</title></head>
 <body class="viewer"><header><strong>Cindy 远程桌面</strong><span id="status" role="status">正在连接…</span><button id="play-screen" type="button" hidden>播放画面</button><button id="disconnect" class="danger" hidden>断开</button></header>
-<section class="stage" id="stage" aria-label="远程画面"><video id="screen" autoplay playsinline muted tabindex="0"></video></section>
+<section class="stage" id="stage" aria-label="远程画面"><video id="screen" autoplay playsinline muted tabindex="0"></video>
+  <span id="pad-cursor" class="pad-cursor" aria-hidden="true" hidden></span>
+  <div id="pad-controls" class="pad-controls" role="group" aria-label="触控板鼠标" hidden>
+    <div class="pad-buttons">
+      <button type="button" data-mouse="0" aria-label="鼠标左键" title="鼠标左键"><span class="pad-mouse" aria-hidden="true"></span></button>
+      <button type="button" data-mouse="2" aria-label="鼠标右键" title="鼠标右键"><span class="pad-mouse" aria-hidden="true"></span></button>
+    </div>
+    <div class="pad-wheel">
+      <button type="button" data-wheel="120" aria-label="向上滚动" title="向上滚动">⌃</button>
+      <button type="button" data-wheel="-120" aria-label="向下滚动" title="向下滚动">⌄</button>
+    </div>
+  </div>
+</section>
 <div class="viewer-tools" id="view-tools" role="group" aria-label="画面工具" hidden>
   <button type="button" class="quiet" id="zoom-out" aria-label="缩小">−</button>
   <button type="button" class="quiet" id="fit" aria-label="适应窗口" title="适应窗口">适应</button>
   <button type="button" class="quiet" id="zoom-in" aria-label="放大">＋</button>
   <button type="button" class="quiet" id="pan" aria-pressed="false" title="拖动画面，不操作远端">平移</button>
   <button type="button" class="quiet" id="fullscreen" hidden>全屏</button>
+  <button type="button" class="quiet" id="trackpad" aria-pressed="false" title="单指滑动移动鼠标，使用屏幕按钮点击" hidden>触控板</button>
   <button type="button" class="quiet" id="right-click" aria-pressed="false" title="下次点按使用右键" hidden>右键</button>
   <button type="button" class="quiet" id="keyboard" aria-expanded="false" aria-controls="text-form" hidden>键盘</button>
 </div>

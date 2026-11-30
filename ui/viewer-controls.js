@@ -34,16 +34,45 @@ export function screenPoint(frame, view, { x, y }, constrain = false) {
   return { x: clamp(screenX, 0, 1), y: clamp(screenY, 0, 1) };
 }
 
+export function moveCursor(frame, view, cursor, from, to) {
+  return { x: clamp(cursor.x + (to.x - from.x) / (frame.width * view.zoom), 0, 1),
+    y: clamp(cursor.y + (to.y - from.y) / (frame.height * view.zoom), 0, 1) };
+}
+
+export function cursorPoint(frame, view, cursor) {
+  return { x: frame.stageWidth / 2 + view.x + (cursor.x - .5) * frame.width * view.zoom,
+    y: frame.stageHeight / 2 + view.y + (cursor.y - .5) * frame.height * view.zoom };
+}
+
 export function mountControls(video, send) {
   const select = (id) => document.getElementById(id);
   const stage = select('stage'), tools = select('view-tools'), form = select('text-form');
   const keyboard = select('keyboard'), field = select('text'), right = select('right-click');
   const pan = select('pan'), fullscreen = select('fullscreen'), zoomOut = select('zoom-out'), zoomIn = select('zoom-in');
+  const trackpad = select('trackpad'), pad = select('pad-controls'), marker = select('pad-cursor');
   const viewport = window.visualViewport;
   const frame = () => fitFrame(stage.getBoundingClientRect(), video.videoWidth, video.videoHeight);
   const touches = new Map();
   let view = fitted, controlling = false, panning = false, rightClick = false, stopped = false;
+  let padMode = matchMedia('(pointer: coarse)').matches, cursor = { x: .5, y: .5 };
   let pressed, mousePan, gesture, pairFrame = 0, moveAt = 0;
+  const padActive = () => padMode && controlling && !panning && !stopped;
+
+  function drawCursor(bounds = frame()) {
+    if (bounds && padActive()) {
+      const { x, y } = cursorPoint(bounds, view, cursor);
+      marker.style.left = x + 'px';
+      marker.style.top = y + 'px';
+    }
+  }
+
+  function refreshPad(bounds = frame()) {
+    trackpad.hidden = !controlling || stopped;
+    trackpad.setAttribute('aria-pressed', String(padMode));
+    pad.hidden = marker.hidden = !bounds || !padActive();
+    right.hidden = !controlling || padMode;
+    drawCursor(bounds);
+  }
 
   function updateView(next = view, bounds = frame()) {
     if (!bounds || stopped) return;
@@ -52,6 +81,7 @@ export function mountControls(video, send) {
     zoomOut.disabled = view.zoom <= 1;
     zoomIn.disabled = view.zoom >= maxZoom;
     tools.hidden = false;
+    drawCursor(bounds);
   }
 
   function zoomBy(factor, anchor) {
@@ -82,12 +112,15 @@ export function mountControls(video, send) {
   function release() {
     const held = pressed;
     pressed = null;
-    if (held) send({ kind: 'release' });
+    if (held) {
+      if (held.surface !== video) held.surface.removeAttribute('data-held');
+      send({ kind: 'release' });
+    }
   }
 
   function cancelPointers() {
     const captured = new Set(touches.keys());
-    if (pressed) captured.add(pressed.id);
+    const held = pressed;
     if (mousePan) captured.add(mousePan.id);
     clearPairFrame();
     release();
@@ -95,14 +128,15 @@ export function mountControls(video, send) {
     mousePan = null;
     gesture = null;
     for (const id of captured) if (video.hasPointerCapture(id)) video.releasePointerCapture(id);
+    if (held?.surface.hasPointerCapture(held.id)) held.surface.releasePointerCapture(held.id);
   }
 
-  function begin(id, button, location) {
+  function begin(id, button, location, surface = video) {
     if (pressed || !controlling || panning || !location) return false;
-    const useRight = button === 0 && rightClick;
+    const useRight = surface === video && button === 0 && rightClick;
     const target = useRight ? 2 : button;
     if (!send({ kind: 'down', button: target, ...location })) return false;
-    pressed = { id, button: target };
+    pressed = { id, button: target, surface };
     if (useRight) setRight(false);
     return true;
   }
@@ -110,8 +144,9 @@ export function mountControls(video, send) {
   function end(id, location) {
     if (pressed?.id !== id) return;
     if (!location) return release();
-    const { button } = pressed;
+    const { button, surface } = pressed;
     pressed = null;
+    if (surface !== video) surface.removeAttribute('data-held');
     send({ kind: 'up', button, ...location });
   }
 
@@ -121,12 +156,30 @@ export function mountControls(video, send) {
     send({ kind: 'move', ...location });
   }
 
+  function placeCursor(from, to) {
+    const bounds = frame();
+    if (!bounds) return;
+    cursor = moveCursor(bounds, view, cursor, from, to);
+    const { x, y } = cursorPoint(bounds, view, cursor);
+    const inset = 10;
+    const nextX = clamp(x, inset, Math.max(inset, bounds.stageWidth - inset));
+    const nextY = clamp(y, inset, Math.max(inset, bounds.stageHeight - inset));
+    if (view.zoom > 1 && (x !== nextX || y !== nextY)) {
+      updateView({ ...view, x: view.x + nextX - x, y: view.y + nextY - y }, bounds);
+    } else drawCursor(bounds);
+    move(cursor);
+  }
+
+  function scrollAtCursor(delta) {
+    if (padActive() && send({ kind: 'move', ...cursor })) send({ kind: 'wheel', delta });
+  }
+
   function touchStart(event) {
     const location = point(event);
     clearPairFrame();
     touches.set(event.pointerId, location);
     if (touches.size === 1) {
-      gesture = { kind: panning || !controlling ? 'pan' : 'tap', start: location, last: location,
+      gesture = { kind: panning || !controlling ? 'pan' : padActive() ? 'cursor' : 'tap', start: location, last: location,
         target: screenPoint(frame(), view, location) };
     } else if (touches.size === 2 && gesture?.kind !== 'ignore') {
       release();
@@ -147,11 +200,15 @@ export function mountControls(video, send) {
     if (gesture.kind === 'ignore') return;
     if (touches.size === 1) {
       if (gesture.kind === 'pan') panBy(gesture.last, location);
+      else if (gesture.kind === 'cursor' && (gesture.moved || distance(gesture.start, location) >= 2)) {
+        gesture.moved = true;
+        placeCursor(gesture.last, location);
+      }
       else if (gesture.kind === 'tap' && distance(gesture.start, location) >= 7) {
         gesture.kind = begin(event.pointerId, 0, gesture.target) ? 'drag' : 'ignore';
       }
       if (gesture?.kind === 'drag') move(screenPoint(frame(), view, location, true));
-      if (gesture) gesture.last = location;
+      if (gesture && (gesture.kind !== 'cursor' || gesture.moved)) gesture.last = location;
       return;
     }
     if (!pairFrame) pairFrame = requestAnimationFrame(movePair);
@@ -185,7 +242,7 @@ export function mountControls(video, send) {
       gesture.carry += center.y - last.y;
       const ticks = clamp(Math.trunc(gesture.carry / 32), -3, 3);
       if (ticks) {
-        const location = screenPoint(bounds, view, gesture.center);
+        const location = padActive() ? cursor : screenPoint(bounds, view, gesture.center);
         if (!gesture.scrolled && (!location || !send({ kind: 'move', ...location }))) return;
         gesture.scrolled = true;
         gesture.carry -= ticks * 32;
@@ -198,6 +255,7 @@ export function mountControls(video, send) {
     if (touches.has(event.pointerId) && clearPairFrame() && !cancelled) movePair();
     if (!touches.delete(event.pointerId)) return;
     if (cancelled) release();
+    else if (gesture?.kind === 'cursor' && gesture.moved) send({ kind: 'move', ...cursor });
     else if (gesture?.kind === 'tap' && distance(gesture.start, point(event)) < 7) {
       const location = screenPoint(frame(), view, point(event));
       if (gesture.target && begin(event.pointerId, 0, location)) end(event.pointerId, location);
@@ -210,7 +268,7 @@ export function mountControls(video, send) {
     const bounds = frame(), location = point(event);
     if (stopped || !bounds) return;
     if (event.pointerType === 'touch') {
-      if ((pressed && !touches.size) || mousePan) return;
+      if ((pressed?.surface === video && !touches.size) || mousePan) return;
       touchStart(event);
     } else {
       if (touches.size || pressed || mousePan) return;
@@ -230,7 +288,9 @@ export function mountControls(video, send) {
       panBy(mousePan.last, location);
       mousePan.last = location;
     } else if (!panning && controlling && !touches.size && (!pressed || pressed.id === event.pointerId)) {
-      move(screenPoint(frame(), view, point(event), Boolean(pressed)));
+      const location = screenPoint(frame(), view, point(event), Boolean(pressed));
+      if (location && padActive()) { cursor = location; drawCursor(); }
+      move(location);
     }
   });
   video.addEventListener('pointerup', (event) => {
@@ -271,6 +331,7 @@ export function mountControls(video, send) {
     stage.toggleAttribute('data-pan', panning);
     pan.setAttribute('aria-pressed', String(panning));
     right.disabled = panning;
+    refreshPad();
   });
   fullscreen.hidden = !document.fullscreenEnabled || !document.body.requestFullscreen;
   fullscreen.addEventListener('click', () => {
@@ -279,6 +340,42 @@ export function mountControls(video, send) {
   });
   document.addEventListener('fullscreenchange', () => { fullscreen.textContent = document.fullscreenElement ? '退出全屏' : '全屏'; });
   right.addEventListener('click', () => setRight(!rightClick));
+  trackpad.addEventListener('click', () => {
+    if (!controlling || stopped) return;
+    cancelPointers();
+    if (stopped) return;
+    padMode = !padMode;
+    setRight(false);
+    if (padMode && panning) {
+      panning = false;
+      stage.removeAttribute('data-pan');
+      pan.setAttribute('aria-pressed', 'false');
+      right.disabled = false;
+    }
+    const bounds = frame();
+    if (padMode && bounds) cursor = screenPoint(bounds, view, bounds, true);
+    refreshPad(bounds);
+  });
+  for (const button of pad.querySelectorAll('[data-mouse]')) {
+    const code = Number(button.dataset.mouse);
+    button.addEventListener('contextmenu', (event) => event.preventDefault());
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0 || !padActive() || !begin(event.pointerId, code, cursor, button)) return;
+      event.preventDefault();
+      button.setAttribute('data-held', '');
+      button.setPointerCapture(event.pointerId);
+    });
+    button.addEventListener('pointerup', (event) => { if (pressed?.surface === button) end(event.pointerId, cursor); });
+    for (const type of ['pointercancel', 'lostpointercapture']) button.addEventListener(type, (event) => {
+      if (pressed?.surface === button && pressed.id === event.pointerId) release();
+    });
+    button.addEventListener('click', (event) => {
+      if (event.detail === 0 && padActive() && begin(-1, code, cursor, button)) end(-1, cursor);
+    });
+  }
+  for (const button of pad.querySelectorAll('[data-wheel]')) {
+    button.addEventListener('click', () => scrollAtCursor(Number(button.dataset.wheel)));
+  }
   keyboard.addEventListener('click', () => { if (controlling) keyboardVisible(form.hidden); });
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -287,7 +384,7 @@ export function mountControls(video, send) {
   for (const key of form.querySelectorAll('[data-key]')) key.addEventListener('click', () => {
     if (controlling) send({ kind: 'key', code: key.dataset.key });
   });
-  video.addEventListener('resize', () => updateView());
+  video.addEventListener('resize', () => { updateView(); refreshPad(); });
   viewport?.addEventListener('resize', fitKeyboard);
   new ResizeObserver(() => updateView()).observe(stage);
 
@@ -297,8 +394,9 @@ export function mountControls(video, send) {
       cancelPointers();
       if (stopped) return;
       controlling = allowed;
-      keyboard.hidden = right.hidden = !allowed;
+      keyboard.hidden = !allowed;
       if (!allowed) { keyboardVisible(false); setRight(false); }
+      refreshPad();
     },
     stop() {
       stopped = true;
@@ -306,6 +404,7 @@ export function mountControls(video, send) {
       controlling = false;
       keyboardVisible(false);
       tools.hidden = true;
+      refreshPad();
     },
   };
 }
