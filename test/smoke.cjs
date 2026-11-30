@@ -402,6 +402,40 @@ async function verifyLan(hostJS, address) {
   }
 }
 
+async function verifyRelay(hostJS) {
+  const original = await hostJS("window.remoteConsole.action('state')");
+  await hostJS("document.getElementById('relay-enable').click()");
+  await eventually(() => hostJS("document.getElementById('network').textContent.includes('本机中转')"), 'relay mode did not turn on');
+  const { url } = await hostJS("window.remoteConsole.action('invite')");
+  await hostJS("window.remoteConsole.action('relay-copy-code')");
+  const accessCode = clipboard.readText();
+  clipboard.clear();
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  assert.notEqual(new URL(url).origin, original.origin);
+  const direct = new WebSocket(original.origin.replace('http:', 'ws:') + '/signal', { origin: original.origin });
+  await assert.rejects(once(direct, 'open'));
+  const viewer = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false, sandbox: true } });
+  try {
+    await viewer.loadURL(url);
+    const browserJS = (source) => viewer.webContents.executeJavaScript(source);
+    await browserJS("document.getElementById('code').value = " + JSON.stringify(accessCode) + "; document.getElementById('pair').requestSubmit();");
+    await eventually(() => browserJS("document.getElementById('status').textContent.includes('等待被控电脑批准')"), 'relay request did not reach pending');
+    assert.equal(BrowserWindow.getAllWindows().some((win) => win.webContents.getURL().endsWith('/capture.html')), false);
+    await hostJS("window.remoteConsole.action('control')");
+    assert.equal((await hostJS("window.remoteConsole.action('state')")).phase, 'pending');
+    await hostJS("document.getElementById('view').click()");
+    const width = await eventually(() => browserJS("document.getElementById('screen').naturalWidth"), 'relay did not decode JPEG', 12000);
+    await hostJS("document.getElementById('stop').click()");
+    await eventually(() => browserJS("!document.getElementById('screen').hasAttribute('src')"), 'relay picture persisted after revocation');
+    assert.equal(BrowserWindow.getAllWindows().some((win) => win.webContents.getURL().endsWith('/capture.html')), false);
+    console.log('Relay: real Windows capture, JPEG (' + width + 'px), approval, no input, and revocation passed');
+  } finally { viewer.destroy(); }
+  assert.equal((await hostJS("window.remoteConsole.action('relay-disable')")).state.relay, false);
+  await eventually(async () => {
+    try { await fetch(new URL(url).origin); return false; } catch { return true; }
+  }, 'relay worker continued listening after explicitly disabling it');
+}
+
 async function run() {
   if (process.env.REMOTE_LISTEN || process.env.REMOTE_CERT || process.env.REMOTE_KEY) throw Error('Smoke test requires private loopback defaults');
   app.on('web-contents-created', (_event, contents) => {
@@ -418,6 +452,7 @@ async function run() {
   if (process.env.LAN_SMOKE_ADDRESS) await verifyLan(hostJS, process.env.LAN_SMOKE_ADDRESS);
   await hostJS("document.getElementById('lan-panel').open = false");
   if (process.env.PREVIEW_PNG) writeFileSync(process.env.PREVIEW_PNG, (await host.webContents.capturePage()).toPNG());
+  await verifyRelay(hostJS);
   for (const mode of ['view', 'control']) {
     const { url } = await hostJS("window.remoteConsole.action('invite')");
     assert.match(url, /^http:\/\/127\.0\.0\.1:/);

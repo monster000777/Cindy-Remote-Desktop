@@ -1,0 +1,13 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="style.css"><script defer src="relay-viewer.js"></script><title>Cindy 中转预览</title></head>
+<body class="console relay-preview"><main>
+  <header><span class="badge">本机中转 · 仅观看</span><h1>中转预览</h1><p id="status" role="status"></p></header>
+  <section class="panel">
+    <form id="pair" hidden>
+      <label>本机测试码 <input id="code" type="password" required maxlength="43" autocomplete="off"></label>
+      <div class="actions"><button id="connect" type="submit">请求观看</button></div>
+    </form>
+    <img id="screen" alt="被控电脑的桌面" width="960" hidden>
+    <div class="actions"><button id="disconnect" type="button" class="danger" hidden>断开观看</button></div>
+  </section>
+</main></body></html>

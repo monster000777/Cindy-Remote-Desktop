@@ -3,7 +3,7 @@
 <body class="console"><main>
   <header><span class="badge">WINDOWS · 试用版</span><h1>Cindy 远程桌面</h1><p id="network">正在启动…</p></header>
   <section class="panel" aria-live="polite"><h2 id="status">等待准备</h2><p id="description"></p>
-  <div id="invitation" hidden><p id="lan-link-hint" hidden>另一台电脑：复制配对链接，粘贴到浏览器。手机：也可以扫下方二维码。</p><img id="qr" alt="一次性配对二维码" width="202" height="202"><div class="actions"><button id="preview">在本机浏览器打开</button><button id="copy" class="quiet">复制配对链接</button></div></div>
+  <div id="invitation" hidden><p id="lan-link-hint" hidden>另一台电脑：复制配对链接，粘贴到浏览器。手机：也可以扫下方二维码。</p><img id="qr" alt="一次性配对二维码" width="202" height="202"><p id="relay-code-hint" hidden>打开链接后需要粘贴本机测试码。仅可在本机试用。</p><div class="actions"><button id="preview">在本机浏览器打开</button><button id="copy" class="quiet">复制配对链接</button><button id="relay-copy-code" class="quiet" hidden>复制本机测试码</button></div></div>
   <div class="actions"><button id="invite">生成配对链接</button><button id="view" hidden>仅允许观看</button><button id="control" hidden>允许操作</button><button id="stop" class="danger" hidden>停止或拒绝</button></div></section>
   <details class="panel lan-panel" id="lan-panel">
     <summary>局域网模式</summary>
@@ -26,6 +26,12 @@
     </div>
     <p id="lan-blocked" hidden>切换模式前，请先停止共享或撤销配对邀请。</p>
     <p id="lan-result" role="status" hidden></p>
+  </details>
+  <details class="panel lan-panel" id="relay-panel">
+    <summary>中转模式 · 仅本机试用</summary>
+    <p>通过本机中转观看主屏幕，不允许操作，不能从其他电脑或手机连接。</p>
+    <div class="actions"><button id="relay-enable" disabled>启用本机中转</button><button id="relay-disable" class="quiet" hidden>退出中转模式</button></div>
+    <p id="relay-result" role="status" hidden></p>
   </details>
   <footer>一次性邀请 · 需要本机确认 · 关闭应用即停止共享</footer>
 </main></body></html>

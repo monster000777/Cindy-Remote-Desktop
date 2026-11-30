@@ -10,6 +10,7 @@ import { lanAddresses, lanSettings, send, settings, startBroker } from './lib/br
 import { inputLine } from './lib/input.mjs';
 import { issueLanCertificate } from './lib/lan-certificates.mjs';
 import { lanOffer } from './lib/lan-ice.mjs';
+import { startLocalRelay } from './lib/relay-client.mjs';
 
 const ui = (file) => fileURLToPath(new URL('./ui/' + file, import.meta.url));
 const native = app.isPackaged ? join(process.resourcesPath, 'InputBridge.exe') : fileURLToPath(new URL('./native/bin/InputBridge.exe', import.meta.url));
@@ -17,6 +18,7 @@ let host, capture, bridge, broker, inviteUrl, screensLocked, answered;
 let directLanCapture = false;
 let switchingListener = false;
 let managedLan;
+let relay;
 const issueCertificate = (address) => issueLanCertificate(join(app.getPath('userData'), 'lan-identity'), address, safeStorage);
 let rateStart = 0, inputCount = 0;
 const labels = { expired: '已过期，请生成新的配对链接', disconnected: '对方已断开', stopped: '已停止共享', locked: '屏幕锁定或系统休眠，已停止共享', display: '显示器发生变化，已停止共享', failed: '画面或输入连接失败，请重试' };
@@ -33,8 +35,12 @@ const session = createSession({
     if (host && !host.isDestroyed()) host.webContents.send('console:state', snapshot(state));
   },
   onEnd(previous, reason) {
-    send(previous.peer, { type: 'ended', message: labels[reason] });
-    previous.peer?.close(1000);
+    if (previous.peer?.relayId) relay?.send({ type: 'end', id: previous.peer.relayId });
+    else if (relay && previous.token) relay.send({ type: 'cancel', token: previous.token });
+    else {
+      send(previous.peer, { type: 'ended', message: labels[reason] });
+      previous.peer?.close(1000);
+    }
     answered = false;
     clearBridge();
     const prior = capture;
@@ -44,11 +50,11 @@ const session = createSession({
 });
 
 function snapshot(state) {
-  return { phase: state.phase, until: state.until, address: state.address, mode: state.mode, message: labels[state.reason], network: broker && broker.address !== '127.0.0.1', origin: broker?.origin, rootFingerprint: managedLan?.root.fingerprint256, inputAvailable: existsSync(native) };
+  return { phase: state.phase, until: state.until, address: state.address, mode: state.mode, message: labels[state.reason], network: broker && broker.address !== '127.0.0.1', origin: relay?.origin ?? broker?.origin, rootFingerprint: managedLan?.root.fingerprint256, inputAvailable: !relay && existsSync(native), relay: Boolean(relay) };
 }
 
 function listen(config) {
-  return startBroker(config, session, { answer(sdp) {
+  return startBroker(config, session, { canPair: () => !relay, answer(sdp) {
     answered = true;
     capture?.webContents.send('capture:answer', sdp);
   } });
@@ -56,6 +62,7 @@ function listen(config) {
 
 async function switchNetwork(enable, choices) {
   if (!broker) return null;
+  if (relay) return { error: '请先退出中转模式。' };
   if (switchingListener || session.read().phase !== 'idle') return { error: '请先停止当前共享或撤销邀请，再切换模式。' };
   if ((broker.address !== '127.0.0.1') === enable) return { state: snapshot(session.read()) };
   switchingListener = true;
@@ -76,6 +83,34 @@ async function switchNetwork(enable, choices) {
     if (error.code?.startsWith('ERR_')) return { error: '无法载入自动签发的局域网证书。' };
     return { error: error.message };
   } finally { switchingListener = false; }
+}
+
+async function switchRelay(enable) {
+  if (!broker || switchingListener || session.read().phase !== 'idle') return { error: '请先停止当前共享或撤销邀请，再切换模式。' };
+  if (broker.address !== '127.0.0.1') return { error: '请先关闭局域网模式。' };
+  if (!enable) { relay?.close(); relay = null; return { state: snapshot(session.read()) }; }
+  if (relay) return { state: snapshot(session.read()) };
+  switchingListener = true;
+  let next;
+  try {
+    next = await startLocalRelay({
+      request({ token, id }) {
+        if (relay !== next) return;
+        if (screensLocked || !session.request(token, { relayId: id }, '本机测试浏览器')) next.send({ type: 'end', id });
+      },
+      ended(id) { if (relay === next && session.read().peer?.relayId === id) session.end('disconnected'); },
+      lost() {
+        if (relay !== next || !next) return;
+        session.end('failed');
+        relay = null;
+        if (host && !host.isDestroyed()) host.webContents.send('console:state', { ...snapshot(session.read()), message: '本机中转已断开，共享已停止。' });
+      },
+    });
+    if (!broker || !host || host.isDestroyed()) { next.close(); return null; }
+    relay = next;
+    return { state: snapshot(session.read()) };
+  } catch { return { error: '无法启动本机中转。' }; }
+  finally { switchingListener = false; }
 }
 
 async function refreshLanCertificate() {
@@ -136,7 +171,7 @@ async function startCapture(active, directLan = broker.address !== '127.0.0.1') 
   });
   try {
     await loaded;
-    if (capture === win && session.permits(active.peer)) contents.send('capture:start', active.mode);
+    if (capture === win && session.permits(active.peer)) contents.send('capture:start', active.peer.relayId ? 'relay-view' : active.mode);
   } catch { if (capture === win) session.end('failed'); }
 }
 
@@ -160,6 +195,9 @@ ipcMain.handle('console:action', async (event, action, choices) => {
     }
     case 'lan-enable': return switchNetwork(true, choices);
     case 'lan-disable': return switchNetwork(false);
+    case 'relay-enable': return switchRelay(true);
+    case 'relay-disable': return switchRelay(false);
+    case 'relay-copy-code': if (relay && state.phase === 'invite') clipboard.writeText(relay.accessCode); return null;
     case 'invite': {
       if (switchingListener || screensLocked || state.phase === 'pending' || state.phase === 'active') return null;
       if (managedLan && Date.now() >= managedLan.renewAt) {
@@ -167,7 +205,17 @@ ipcMain.handle('console:action', async (event, action, choices) => {
         if (!broker || screensLocked || session.read() !== state) return null;
       }
       const token = session.invite();
-      const url = broker.origin + '/#' + token;
+      const currentRelay = relay;
+      if (currentRelay && !await currentRelay.publish(token)) {
+        if (session.read().token === token) session.end('failed');
+        return { error: '无法登记中转邀请，请重试。' };
+      }
+      const url = (currentRelay?.origin ?? broker.origin) + '/#' + token;
+      if (currentRelay) {
+        if (session.read().token !== token) return null;
+        inviteUrl = url;
+        return { url };
+      }
       const qr = await QRCode.toDataURL(url, { width: 232, margin: 2 });
       if (session.read().token !== token) return null;
       inviteUrl = url;
@@ -178,9 +226,10 @@ ipcMain.handle('console:action', async (event, action, choices) => {
     case 'stop': session.end(); return null;
     case 'view':
     case 'control': {
-      if (screensLocked || (action === 'control' && !existsSync(native))) return null;
+      if (screensLocked || (action === 'control' && (relay || !existsSync(native)))) return null;
       const active = session.approve(action);
       if (!active) return null;
+      if (active.peer.relayId && !relay?.send({ type: 'approve', id: active.peer.relayId })) { session.end('failed'); return null; }
       rateStart = 0;
       inputCount = 0;
       if (action === 'control') startBridge();
@@ -196,6 +245,10 @@ ipcMain.on('capture:event', (event, msg) => {
   const current = session.read();
   if (!session.permits(current.peer)) return;
   if (msg.type === 'failed') return session.end('failed');
+  if (current.peer.relayId) {
+    if (msg.type === 'jpeg') relay?.frame(current.peer.relayId, msg.data);
+    return;
+  }
   if (msg.type === 'offer' && typeof msg.sdp === 'string' && msg.sdp.length < 90_000) {
     const sdp = directLanCapture ? lanOffer(msg.sdp, broker.address) : msg.sdp;
     if (!sdp) {
@@ -215,7 +268,7 @@ ipcMain.on('capture:event', (event, msg) => {
   bridge.stdin.write(line + '\n');
 });
 
-app.on('before-quit', () => { session.end(); broker?.close(); broker = null; });
+app.on('before-quit', () => { session.end(); relay?.close(); relay = null; broker?.close(); broker = null; });
 app.on('window-all-closed', () => app.quit());
 
 void app.whenReady().then(async () => {
