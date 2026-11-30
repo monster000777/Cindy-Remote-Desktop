@@ -41,7 +41,20 @@ function observeLanCandidates(selectedAddress, blockMdns) {
   };
 }
 
-async function verifyLanVideo(hostJS, origin, address, certificate, mode, expectFallback) {
+function gateScreenPlayback(reject) {
+  const screen = document.querySelector('video');
+  const play = screen.play.bind(screen);
+  screen.autoplay = false;
+  screen.play = () => {
+    if (navigator.userActivation.isActive && !window.holdManualPlayback) return play();
+    if (navigator.userActivation.isActive) return new Promise(() => {});
+    if (!reject) return new Promise(() => {});
+    window.screenAutoplayRejected = true;
+    return Promise.reject(new DOMException('Simulated browser autoplay policy', 'NotAllowedError'));
+  };
+}
+
+async function verifyLanVideo(hostJS, origin, address, certificate, mode, expectFallback, playbackPolicy) {
   const browserSession = session.fromPartition('lan-viewer-' + mode);
   browserSession.setCertificateVerifyProc((request, callback) => {
     callback(request.hostname === address && new X509Certificate(request.certificate.data).fingerprint256 === certificate ? 0 : -3);
@@ -53,15 +66,45 @@ async function verifyLanVideo(hostJS, origin, address, certificate, mode, expect
     await viewer.loadURL(url);
     const browserJS = (source) => viewer.webContents.executeJavaScript(source);
     await browserJS('(' + observeLanCandidates.toString() + ')(' + JSON.stringify(address) + ', ' + !expectFallback + ')');
+    if (playbackPolicy) await browserJS('(' + gateScreenPlayback.toString() + ')(' + (playbackPolicy === 'blocked') + ')');
     const status = () => browserJS("document.getElementById('status').textContent");
+    const playVisible = () => browserJS("document.getElementById('play-screen')?.hidden === false");
+    const tapPlay = () => viewer.webContents.executeJavaScript("document.getElementById('play-screen').click()", true);
+    const playing = mode === 'control' ? '已连接 · 可以操作' : '已连接 · 仅观看';
     await eventually(async () => (await status()).includes('等待被控电脑批准'), 'LAN viewer did not reach pending');
     assert.equal(await browserJS("document.querySelector('video').srcObject === null"), true);
     await hostJS("window.remoteConsole.action(" + JSON.stringify(mode) + ")");
+    if (playbackPolicy === 'revoked') {
+      await eventually(async () => (await status()) === '已连接 · 等待画面…', 'not waiting for first frame');
+      await hostJS("window.remoteConsole.action('stop')");
+      await eventually(async () => (await status()) === '已停止共享', 'revocation before first frame not reported');
+      await pause(6200);
+      assert.equal(await status(), '已停止共享');
+      assert.equal(await playVisible(), false);
+      assert.equal(await browserJS("document.querySelector('video').srcObject === null"), true);
+      console.log('LAN revocation before first frame: no stale playback UI after timeout');
+      return;
+    }
+    if (playbackPolicy) {
+      await eventually(playVisible, 'autoplay ' + playbackPolicy + ': no manual play button', 11000);
+      assert.equal(await browserJS("document.querySelector('video').paused"), true);
+      if (playbackPolicy === 'blocked') {
+        assert.equal(await browserJS('window.screenAutoplayRejected'), true);
+        assert.match(await status(), /浏览器未自动播放/);
+        await browserJS('window.holdManualPlayback = true');
+        await tapPlay();
+        await eventually(async () => (await status()).includes('已连接，但画面未开始播放'), 'delayed manual retry left a stale autoplay message', 11000);
+        await browserJS('window.holdManualPlayback = false');
+      } else assert.match(await status(), /已连接，但画面未开始播放/);
+      await tapPlay();
+    }
     const dimensions = await eventually(async () => {
       const label = await status();
-      if (!label.includes('等待') && !label.includes('正在连接') && !label.includes('已连接')) throw Error('LAN ' + mode + ': ' + label);
-      return browserJS("document.querySelector('video').videoWidth > 0 && document.querySelector('video').videoWidth + 'x' + document.querySelector('video').videoHeight");
+      if (!label.includes('等待') && !label.includes('正在连接') && !label.includes('已连接') && !label.includes('未自动播放')) throw Error('LAN ' + mode + ': ' + label);
+      if (label !== playing) return false;
+      return browserJS("!document.querySelector('video').paused && document.querySelector('video').videoWidth > 0 && document.querySelector('video').videoWidth + 'x' + document.querySelector('video').videoHeight");
     }, 'LAN did not decode video without mDNS', 18000);
+    assert.equal(await playVisible(), false);
     if (!expectFallback) assert.equal(await browserJS('window.maskedAnswer'), true, 'LAN viewer did not send masked answer');
     await eventually(() => browserJS("document.getElementById('text-form').hidden === " + (mode === 'view')), 'LAN input channel not in expected state');
     const candidates = (await browserJS('window.remoteOffer')).match(/^a=candidate:.*$/gm);
@@ -70,8 +113,22 @@ async function verifyLanVideo(hostJS, origin, address, certificate, mode, expect
     if (expectFallback) assert.ok(hosts.some((host) => host.endsWith('.local')), 'LAN offer did not fall back to mDNS');
     else assert.ok(hosts.every((host) => host === address), 'LAN offer advertised another address');
     console.log('LAN ' + mode + ': video ' + dimensions + ' and correct input state ' + (expectFallback ? 'with mDNS fallback' : 'without mDNS'));
+    if (playbackPolicy) console.log('LAN manual playback recovered from ' + playbackPolicy + ' autoplay');
+    if (playbackPolicy === 'blocked') {
+      await browserJS("document.querySelector('video').pause()");
+      await eventually(playVisible, 'no resume button after playback paused');
+      assert.match(await status(), /画面已暂停/);
+      const pausedAt = await browserJS("document.querySelector('video').currentTime");
+      await tapPlay();
+      await eventually(async () => (await status()) === playing, 'manual playback did not resume after pause');
+      assert.equal(await playVisible(), false);
+      await eventually(() => browserJS('!document.querySelector("video").paused && document.querySelector("video").currentTime > ' + pausedAt), 'resumed video did not advance');
+      await browserJS("document.querySelector('video').pause()");
+      await eventually(playVisible, 'no resume button after second pause');
+    }
     await hostJS("window.remoteConsole.action('stop')");
     await eventually(() => browserJS("document.querySelector('video').srcObject === null"), 'LAN video persisted after revocation');
+    assert.equal(await playVisible(), false);
   } catch (error) {
     console.error(await viewer.webContents.executeJavaScript('({status: document.querySelector("#status")?.textContent, candidateCount: window.remoteOffer?.match(/^a=candidate:/gm)?.length, maskedAnswer: window.maskedAnswer})'));
     throw error;
@@ -149,7 +206,9 @@ async function verifyLan(hostJS, address) {
     await click('lan-enable');
     await eventually(async () => (await state()).network, 'failed to re-enable LAN');
     assert.equal(await fetchStatus(), 200);
-    for (const mode of ['view', 'control']) await verifyLanVideo(hostJS, origin, address, serverFingerprint, mode, process.env.LAN_SMOKE_EXPECT_MDNS === '1');
+    const expectFallback = process.env.LAN_SMOKE_EXPECT_MDNS === '1';
+    for (const mode of ['view', 'control']) await verifyLanVideo(hostJS, origin, address, serverFingerprint, mode, expectFallback);
+    for (const playbackPolicy of ['blocked', 'delayed', 'revoked']) await verifyLanVideo(hostJS, origin, address, serverFingerprint, 'view', expectFallback, playbackPolicy);
     await click('lan-disable');
     await eventually(async () => !(await state()).network, 'failed to return to loopback again');
     console.log('LAN: automatic certificate/export/reuse, copied invite, port conflict rollback, HTTPS/WSS pairing, and listener teardown passed');

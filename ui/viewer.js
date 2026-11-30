@@ -1,16 +1,19 @@
 const select = (id) => document.getElementById(id);
 const video = select('screen');
+const playButton = select('play-screen');
 const display = (text) => { select('status').textContent = text; };
 const token = location.hash.slice(1);
 if (location.hash) history.replaceState(null, '', location.pathname);
-let socket, connection, input, pointer, gone, moveAt = 0;
+let socket, connection, input, pointer, gone, frameTimer, moveAt = 0;
 
 function stop(text) {
   if (gone) return;
   gone = true;
+  clearTimeout(frameTimer);
   connection?.close();
   socket?.close();
   video.srcObject = null;
+  playButton.hidden = true;
   select('text-form').hidden = true;
   select('disconnect').hidden = true;
   display(text);
@@ -43,9 +46,55 @@ else {
       if (message.type !== 'offer' || connection) return;
       display('正在连接屏幕…');
       connection = new RTCPeerConnection({ iceServers: [] });
-      connection.addEventListener('track', ({ track, streams }) => { video.srcObject = streams[0] || new MediaStream([track]); });
+      let started = false, blocked = false;
+      const waitForScreen = () => {
+        clearTimeout(frameTimer);
+        if (gone || started || blocked || connection.connectionState !== 'connected') return;
+        display('已连接 · 等待画面…');
+        frameTimer = setTimeout(() => {
+          if (gone || started || blocked || connection.connectionState !== 'connected') return;
+          playButton.hidden = !video.srcObject;
+          display(video.srcObject ? '已连接，但画面未开始播放。可点「播放画面」重试。' : '已连接，但未收到画面轨道。');
+        }, 6000);
+      };
+      const playScreen = () => {
+        video.play().catch((error) => {
+          if (gone || !video.paused || error.name !== 'NotAllowedError') return;
+          blocked = true;
+          playButton.hidden = false;
+          display('浏览器未自动播放，请点「播放画面」。');
+        });
+      };
+      playButton.addEventListener('click', () => {
+        if (gone || !video.srcObject) return;
+        blocked = false;
+        if (connection.connectionState !== 'connected') display('正在连接屏幕…');
+        waitForScreen();
+        playScreen();
+      });
+      video.addEventListener('playing', () => {
+        if (gone || video.paused) return;
+        started = true;
+        blocked = false;
+        clearTimeout(frameTimer);
+        playButton.hidden = true;
+        display(message.mode === 'control' ? '已连接 · 可以操作' : '已连接 · 仅观看');
+      });
+      video.addEventListener('pause', () => {
+        if (gone || !started || !video.paused) return;
+        started = false;
+        playButton.hidden = false;
+        display('画面已暂停，请点「播放画面」。');
+      });
+      connection.addEventListener('track', ({ track, streams }) => {
+        if (gone || track.kind !== 'video') return;
+        video.muted = true;
+        video.srcObject = streams[0] || new MediaStream([track]);
+        playScreen();
+      });
       connection.addEventListener('connectionstatechange', () => {
-        if (connection.connectionState === 'connected') display(message.mode === 'control' ? '已连接 · 可以操作' : '已连接 · 仅观看');
+        if (connection.connectionState === 'connected') waitForScreen();
+        else clearTimeout(frameTimer);
         if (connection.connectionState === 'failed') stop('无法建立画面连接。');
       });
       if (message.mode === 'control') connection.addEventListener('datachannel', ({ channel }) => {
