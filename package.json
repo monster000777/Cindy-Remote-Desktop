@@ -1,0 +1,23 @@
+{
+  "name": "cindy-remote-preview", "version": "0.1.0", "private": true,
+  "description": "Local-first Windows remote desktop preview",
+  "author": "Cindy Remote Desktop contributors", "license": "Apache-2.0",
+  "type": "module", "main": "main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "prestart": "node scripts/build-input.mjs",
+    "test": "node --test test/*.test.mjs",
+    "smoke": "node scripts/build-input.mjs && electron test/smoke.cjs",
+    "dist": "node scripts/build-input.mjs && electron-builder --win --x64 --publish never"
+  },
+  "dependencies": {"qrcode": "1.5.4", "ws": "8.21.0"},
+  "devDependencies": {"electron": "42.11.18", "electron-builder": "26.18.0"},
+  "build": {
+    "appId": "local.cindy.remote.preview", "productName": "Cindy Remote Desktop",
+    "artifactName": "Cindy-Remote-Desktop-Preview.${ext}",
+    "files": ["*.mjs", "lib/**/*", "ui/**/*", "LICENSE", "NOTICE"],
+    "extraResources": [{"from":"native/bin/InputBridge.exe","to":"InputBridge.exe"}],
+    "win": {"target": ["nsis"], "signAndEditExecutable": false},
+    "nsis": {"oneClick": false, "perMachine": false, "allowElevation": false, "allowToChangeInstallationDirectory": true}
+  }
+}

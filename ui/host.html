@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src data:"><link rel="stylesheet" href="style.css"><script defer src="host.js"></script><title>Cindy 远程桌面</title></head>
+<body class="console"><main>
+  <header><span class="badge">WINDOWS · 试用版</span><h1>Cindy 远程桌面</h1><p id="network">正在启动…</p></header>
+  <section class="panel" aria-live="polite"><h2 id="status">等待准备</h2><p id="description"></p>
+  <div id="invitation" hidden><img id="qr" alt="一次性配对二维码" width="202" height="202"><div class="actions"><button id="preview">在本机浏览器打开</button><button id="copy" class="quiet">复制链接</button></div></div>
+  <div class="actions"><button id="invite">生成配对链接</button><button id="view" hidden>仅允许观看</button><button id="control" hidden>允许操作</button><button id="stop" class="danger" hidden>停止或拒绝</button></div></section>
+  <details class="panel lan-panel" id="lan-panel">
+    <summary>局域网模式</summary>
+    <div id="lan-config">
+      <p>让同一局域网内的设备扫码连接。选择控制端浏览器信任、且与所选 IP 匹配的 HTTPS 证书。</p>
+      <div class="lan-fields">
+        <label>本机 IP<select id="lan-address"><option value="">正在读取地址…</option></select></label>
+        <label>端口<input id="lan-port" type="number" min="1" max="65535" step="1" value="8443"></label>
+      </div>
+      <div class="lan-file"><button id="lan-cert" class="quiet">选择证书</button><span id="lan-cert-name">未选择</span></div>
+      <div class="lan-file"><button id="lan-key" class="quiet">选择私钥</button><span id="lan-key-name">未选择</span></div>
+      <div class="actions"><button id="lan-enable" disabled>启用局域网模式</button></div>
+    </div>
+    <div id="lan-active" hidden><p>已开启局域网 HTTPS 监听。生成配对链接后，仍须在这里批准。</p><button id="lan-disable" class="quiet">切回本机模式</button></div>
+    <p id="lan-blocked" hidden>切换模式前，请先停止共享或撤销配对邀请。</p>
+    <p id="lan-result" role="status" hidden></p>
+  </details>
+  <footer>一次性邀请 · 需要本机确认 · 关闭应用即停止共享</footer>
+</main></body></html>
