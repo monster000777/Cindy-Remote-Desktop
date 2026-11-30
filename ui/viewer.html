@@ -1,6 +1,15 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/style.css"><script defer src="/viewer.js"></script><title>Cindy 远程桌面 · 控制页</title></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><link rel="stylesheet" href="/style.css"><script type="module" src="/viewer.js"></script><title>Cindy 远程桌面 · 控制页</title></head>
 <body class="viewer"><header><strong>Cindy 远程桌面</strong><span id="status" role="status">正在连接…</span><button id="play-screen" type="button" hidden>播放画面</button><button id="disconnect" class="danger" hidden>断开</button></header>
-<section class="stage"><video id="screen" autoplay playsinline muted tabindex="0"></video></section>
-<form id="text-form" hidden><label for="text">发送文字</label><input id="text" type="text" autocomplete="off" maxlength="120" placeholder="支持中文；在电脑上先选中文本框"><button>发送</button><button type="button" class="quiet" id="enter">回车</button></form>
+<section class="stage" id="stage" aria-label="远程画面"><video id="screen" autoplay playsinline muted tabindex="0"></video></section>
+<div class="viewer-tools" id="view-tools" role="group" aria-label="画面工具" hidden>
+  <button type="button" class="quiet" id="zoom-out" aria-label="缩小">−</button>
+  <button type="button" class="quiet" id="fit" aria-label="适应窗口" title="适应窗口">适应</button>
+  <button type="button" class="quiet" id="zoom-in" aria-label="放大">＋</button>
+  <button type="button" class="quiet" id="pan" aria-pressed="false" title="拖动画面，不操作远端">平移</button>
+  <button type="button" class="quiet" id="fullscreen" hidden>全屏</button>
+  <button type="button" class="quiet" id="right-click" aria-pressed="false" title="下次点按使用右键" hidden>右键</button>
+  <button type="button" class="quiet" id="keyboard" aria-expanded="false" aria-controls="text-form" hidden>键盘</button>
+</div>
+<form id="text-form" hidden><label for="text">发送文字</label><input id="text" type="text" aria-label="发送文字" autocomplete="off" maxlength="120" placeholder="在远端选中文本框后输入"><button>发送</button><button type="button" class="quiet" data-key="Backspace">退格</button><button type="button" class="quiet" data-key="Tab">Tab</button><button type="button" class="quiet" data-key="Enter">回车</button><button type="button" class="quiet" data-key="Escape">Esc</button></form>
 </body></html>

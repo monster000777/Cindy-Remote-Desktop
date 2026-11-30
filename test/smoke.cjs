@@ -54,6 +54,102 @@ function gateScreenPlayback(reject) {
   };
 }
 
+async function verifyViewerControls(contents, mode) {
+  const browserJS = (source) => contents.executeJavaScript(source);
+  await browserJS(
+    "window.sentInput = []; const original = RTCDataChannel.prototype.send; " +
+    "RTCDataChannel.prototype.send = function (data) { " +
+    "if (this.label === 'input') window.sentInput.push(JSON.parse(data)); else original.call(this, data); }; void 0;"
+  );
+  const events = () => browserJS('window.sentInput.splice(0)');
+  const click = (id) => browserJS('document.getElementById(' + JSON.stringify(id) + ').click()');
+  const center = () => browserJS(
+    '(() => { const stage = document.querySelector("#stage").getBoundingClientRect(); ' +
+    'return { x: Math.round(stage.x + stage.width / 2), y: Math.round(stage.y + stage.height / 2) }; })()'
+  );
+  const transform = () => browserJS('document.querySelector("video").style.transform');
+  const kinds = (list) => list.map((event) => event.kind);
+  const protocol = contents.debugger;
+  protocol.attach('1.3');
+  try {
+    const mouse = (type, point, extra) => protocol.sendCommand('Input.dispatchMouseEvent', { type, ...point, ...extra });
+    const desktop = await center();
+    await mouse('mouseWheel', desktop, { deltaX: 0, deltaY: -40, modifiers: 2 });
+    await eventually(async () => !(await transform()).endsWith('scale(1)'), 'Ctrl-wheel did not zoom');
+    await mouse('mousePressed', desktop, { button: 'left', buttons: 1, clickCount: 1 });
+    await mouse('mouseReleased', desktop, { button: 'left', buttons: 0, clickCount: 1 });
+    const desktopInput = await events();
+    assert.deepEqual(kinds(desktopInput), mode === 'control' ? ['down', 'up'] : []);
+    for (const item of desktopInput) assert.ok(Math.abs(item.x - .5) < .01 && Math.abs(item.y - .5) < .01);
+    await click('fit');
+    assert.ok((await transform()).endsWith('scale(1)'));
+
+    await protocol.sendCommand('Emulation.setDeviceMetricsOverride', { width: 360, height: 700, deviceScaleFactor: 2, mobile: true });
+    await eventually(() => browserJS('innerWidth === 360'), 'mobile viewport not applied');
+    const middle = await center();
+    const finger = (id, x, y) => ({ id, x: middle.x + x, y: middle.y + y });
+    const touch = (type, ...touchPoints) => protocol.sendCommand('Input.dispatchTouchEvent', { type, touchPoints });
+    await touch('touchStart', finger(0, -30, 0), finger(1, 30, 0));
+    await touch('touchMove', finger(0, -72, 0), finger(1, 72, 0));
+    await touch('touchEnd');
+    assert.ok((await transform()).endsWith('scale(2.4)'), 'two fingers did not pinch-zoom');
+    assert.deepEqual(await events(), [], 'pinch must not send remote input');
+
+    const tap = async () => { await touch('touchStart', finger(0, 0, 0)); await touch('touchEnd'); };
+    if (mode === 'view') {
+      await tap();
+      await click('keyboard');
+      await click('right-click');
+      assert.deepEqual(await events(), [], 'view-only must not send remote input');
+      assert.equal(await browserJS('document.getElementById("text-form").hidden'), true);
+      return;
+    }
+
+    await click('pan');
+    const zoomed = await transform();
+    await touch('touchStart', finger(0, 0, 0));
+    await touch('touchMove', finger(0, 60, 0));
+    await touch('touchEnd');
+    assert.notEqual(await transform(), zoomed, 'single-finger pan did not move the zoomed image');
+    assert.deepEqual(await events(), []);
+    await click('pan');
+    await click('fit');
+
+    await click('right-click');
+    await tap();
+    await tap();
+    assert.deepEqual((await events()).map(({ kind, button }) => [kind, button]), [['down', 2], ['up', 2], ['down', 0], ['up', 0]]);
+
+    await touch('touchStart', finger(0, -30, 0), finger(1, 30, 0));
+    await touch('touchMove', finger(0, -30, 64), finger(1, 30, 64));
+    await touch('touchEnd');
+    const scroll = await events();
+    assert.equal(scroll[0]?.kind, 'move');
+    assert.ok(scroll.slice(1).every((event) => event.kind === 'wheel' && event.delta > 0));
+    assert.equal(scroll.slice(1).reduce((sum, event) => sum + event.delta, 0), 240);
+
+    await touch('touchStart', finger(0, 0, 0));
+    await touch('touchMove', finger(0, 30, 0));
+    await touch('touchStart', finger(0, 30, 0), finger(1, -30, 0));
+    await touch('touchEnd');
+    assert.deepEqual(kinds(await events()).filter((kind) => kind !== 'move'), ['down', 'release']);
+    await touch('touchStart', finger(0, 0, 0));
+    await touch('touchMove', finger(0, 25, 0));
+    await touch('touchCancel');
+    assert.deepEqual(kinds(await events()).filter((kind) => kind !== 'move'), ['down', 'release']);
+
+    await click('keyboard');
+    assert.equal(await browserJS('document.activeElement.id'), 'text');
+    await browserJS('document.getElementById("text").value = "中文"; document.getElementById("text-form").requestSubmit();');
+    await browserJS('document.querySelector(\'[data-key="Enter"]\').click()');
+    assert.deepEqual(await events(), [{ kind: 'text', text: '中文' }, { kind: 'key', code: 'Enter' }]);
+    await click('keyboard');
+    assert.equal(await browserJS('document.getElementById("text-form").hidden'), true);
+  } finally {
+    protocol.detach();
+  }
+}
+
 async function verifyLanVideo(hostJS, origin, address, certificate, mode, expectFallback, playbackPolicy) {
   const browserSession = session.fromPartition('lan-viewer-' + mode);
   browserSession.setCertificateVerifyProc((request, callback) => {
@@ -106,7 +202,13 @@ async function verifyLanVideo(hostJS, origin, address, certificate, mode, expect
     }, 'LAN did not decode video without mDNS', 18000);
     assert.equal(await playVisible(), false);
     if (!expectFallback) assert.equal(await browserJS('window.maskedAnswer'), true, 'LAN viewer did not send masked answer');
-    await eventually(() => browserJS("document.getElementById('text-form').hidden === " + (mode === 'view')), 'LAN input channel not in expected state');
+    await eventually(() => browserJS("document.getElementById('keyboard').hidden === " + (mode === 'view')), 'LAN input channel not in expected state');
+    if (!expectFallback && !playbackPolicy) {
+      await eventually(() => browserJS("document.getElementById('view-tools')?.hidden === false"), 'viewer is missing zoom and fit controls');
+      assert.equal(await browserJS("document.getElementById('text-form').hidden"), true, 'keyboard panel should start collapsed');
+      await verifyViewerControls(viewer.webContents, mode);
+      console.log('LAN ' + mode + ': desktop and mobile viewer interactions passed');
+    }
     const candidates = (await browserJS('window.remoteOffer')).match(/^a=candidate:.*$/gm);
     assert.ok(candidates?.length);
     const hosts = candidates.map((line) => line.split(/\s+/)[4]);
@@ -129,6 +231,7 @@ async function verifyLanVideo(hostJS, origin, address, certificate, mode, expect
     await hostJS("window.remoteConsole.action('stop')");
     await eventually(() => browserJS("document.querySelector('video').srcObject === null"), 'LAN video persisted after revocation');
     assert.equal(await playVisible(), false);
+    assert.equal(await browserJS("document.getElementById('view-tools').hidden"), true);
   } catch (error) {
     console.error(await viewer.webContents.executeJavaScript('({status: document.querySelector("#status")?.textContent, candidateCount: window.remoteOffer?.match(/^a=candidate:/gm)?.length, maskedAnswer: window.maskedAnswer})'));
     throw error;
@@ -251,7 +354,7 @@ async function run() {
         if (!label.includes('正在连接') && !label.includes('等待') && !label.includes('已连接')) throw Error(label);
         return browserJS("document.querySelector('video').videoWidth > 0 && document.querySelector('video').videoWidth + 'x' + document.querySelector('video').videoHeight");
       }, 'no decoded video');
-      await eventually(() => browserJS("document.getElementById('text-form').hidden === " + (mode === 'view')), 'input channel not in expected state');
+      await eventually(() => browserJS("document.getElementById('keyboard').hidden === " + (mode === 'view')), 'input channel not in expected state');
       console.log(mode + ': received video ' + dimensions + ', correct control state');
     } finally { await hostJS("window.remoteConsole.action('stop')"); }
     await eventually(() => browserJS("document.querySelector('video').srcObject === null"), 'video persisted after revocation');

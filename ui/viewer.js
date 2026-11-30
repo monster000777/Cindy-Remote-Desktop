@@ -1,20 +1,23 @@
+import { mountControls } from './viewer-controls.js';
+
 const select = (id) => document.getElementById(id);
 const video = select('screen');
 const playButton = select('play-screen');
 const display = (text) => { select('status').textContent = text; };
 const token = location.hash.slice(1);
 if (location.hash) history.replaceState(null, '', location.pathname);
-let socket, connection, input, pointer, gone, frameTimer, moveAt = 0;
+let socket, connection, input, gone, frameTimer;
+const controls = mountControls(video, send);
 
 function stop(text) {
   if (gone) return;
   gone = true;
   clearTimeout(frameTimer);
+  controls.stop();
   connection?.close();
   socket?.close();
   video.srcObject = null;
   playButton.hidden = true;
-  select('text-form').hidden = true;
   select('disconnect').hidden = true;
   display(text);
 }
@@ -98,9 +101,12 @@ else {
         if (connection.connectionState === 'failed') stop('无法建立画面连接。');
       });
       if (message.mode === 'control') connection.addEventListener('datachannel', ({ channel }) => {
-        if (channel.label !== 'input') return channel.close();
+        if (gone || channel.label !== 'input') return channel.close();
         input = channel;
-        input.addEventListener('open', () => { select('text-form').hidden = false; });
+        const enable = () => { if (!gone && input === channel) controls.setControl(true); };
+        channel.addEventListener('open', enable);
+        channel.addEventListener('close', () => { if (!gone && input === channel) controls.setControl(false); });
+        if (channel.readyState === 'open') enable();
       });
       await connection.setRemoteDescription({ type: 'offer', sdp: message.sdp });
       await connection.setLocalDescription(await connection.createAnswer());
@@ -110,68 +116,11 @@ else {
   });
 }
 
-const send = (event) => {
+function send(event) {
   if (input?.readyState !== 'open') return false;
   if (input.bufferedAmount > 4096) { if (event.kind !== 'move') stop('操作连接拥塞，已断开保护。'); return false; }
   try { input.send(JSON.stringify(event)); return true; } catch { stop('操作连接已断开。'); return false; }
-};
-
-const clamp = (value) => Math.max(0, Math.min(1, value));
-function position(event, constrain) {
-  const rect = video.getBoundingClientRect();
-  if (!video.videoWidth || !video.videoHeight || !rect.width || !rect.height) return null;
-  const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
-  const width = video.videoWidth * scale, height = video.videoHeight * scale;
-  const origin = { x: rect.left + (rect.width - width) / 2, y: rect.top + (rect.height - height) / 2 };
-  const point = { x: event.clientX, y: event.clientY };
-  const layout = () => ({ ...origin, width, height });
-  const p = point;
-  const r = layout(), x = (p.x - r.x) / r.width, y = (p.y - r.y) / r.height;
-  return constrain ? { x: clamp(x), y: clamp(y) } : x >= 0 && x <= 1 && y >= 0 && y <= 1 ? { x, y } : null;
 }
 
-video.addEventListener('contextmenu', (event) => event.preventDefault());
-video.addEventListener('pointerdown', (event) => {
-  if (pointer || ![0, 2].includes(event.button)) return;
-  const pos = position(event, false);
-  if (!pos || !send({ kind: 'down', button: event.button, ...pos })) return;
-  event.preventDefault();
-  video.focus({ preventScroll: true });
-  pointer = { id: event.pointerId, button: event.button };
-  video.setPointerCapture(event.pointerId);
-});
-video.addEventListener('pointermove', (event) => {
-  if (moveAt + 25 > performance.now() || (pointer ? event.pointerId !== pointer.id : event.pointerType === 'touch')) return;
-  moveAt = performance.now();
-  const pos = position(event, Boolean(pointer));
-  if (pos) send({ kind: 'move', ...pos });
-});
-video.addEventListener('pointerup', (event) => {
-  if (pointer?.id !== event.pointerId) return;
-  const pos = position(event, true);
-  if (pos) send({ kind: 'up', button: pointer.button, ...pos });
-  else send({ kind: 'release' });
-  pointer = null;
-});
-function release() { if (pointer) send({ kind: 'release' }); pointer = null; }
-for (const event of ['pointercancel', 'lostpointercapture', 'blur']) video.addEventListener(event, release);
-window.addEventListener('blur', release);
-video.addEventListener('wheel', (event) => {
-  if (!position(event, false)) return;
-  if (send({ kind: 'wheel', delta: Math.sign(event.deltaY) * -120 })) event.preventDefault();
-}, { passive: false });
-video.addEventListener('keydown', (event) => {
-  if (event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
-  const key = event.key;
-  const safe = ['Enter', 'Escape', 'Backspace', 'Tab', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown'];
-  if (!safe.includes(key) && key.length !== 1) return;
-  if (send(safe.includes(key) ? { kind: 'key', code: key } : { kind: 'text', text: key })) event.preventDefault();
-});
-select('text-form').addEventListener('submit', (event) => {
-  event.preventDefault();
-  const field = select('text');
-  if (field.value && send({ kind: 'text', text: field.value })) field.value = '';
-});
-select('enter').addEventListener('click', () => send({ kind: 'key', code: 'Enter' }));
 select('disconnect').addEventListener('click', () => { if (socket?.readyState === WebSocket.OPEN) socket.send('{"type":"leave"}'); stop('你已断开。'); });
 window.addEventListener('pagehide', () => stop('已断开。'));
