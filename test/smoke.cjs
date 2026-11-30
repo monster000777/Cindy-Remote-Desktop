@@ -198,6 +198,24 @@ async function verifyViewerControls(contents, mode) {
     assert.equal(wheel[0].x, drag.at(-1).x);
     assert.equal(wheel[1].delta, -120);
 
+    await click('fit');
+    await touch('touchStart', finger(0, -122, 0), finger(1, -74, 0));
+    await touch('touchMove', finger(0, -177, 0), finger(1, -27, 0));
+    await touch('touchEnd');
+    assert.ok((await transform()).endsWith('scale(3.125)'));
+    assert.deepEqual(await events(), [], 'touchpad pinch must not send remote input');
+    const stageBox = await browserJS('document.getElementById("stage").getBoundingClientRect().toJSON()');
+    const zoomedCursor = await marker();
+    const cursorCenterX = zoomedCursor.x + zoomedCursor.width / 2;
+    assert.ok(cursorCenterX > stageBox.left && cursorCenterX < stageBox.right, 'zoom clipped the touchpad cursor');
+    const picture = await browserJS('(() => { const video = document.getElementById("screen"), box = video.getBoundingClientRect();' +
+      'return { centerX: box.x + box.width / 2, width: Math.min(box.width, box.height * video.videoWidth / video.videoHeight) }; })()');
+    await touch('touchStart', left);
+    await touch('touchEnd');
+    const zoomedClick = await events();
+    assert.deepEqual(kinds(zoomedClick), ['down', 'up']);
+    assert.ok(zoomedClick.every((event) => Math.abs(picture.centerX + (event.x - .5) * picture.width - cursorCenterX) < 1));
+
     await protocol.sendCommand('Emulation.setDeviceMetricsOverride', { width: 700, height: 360, deviceScaleFactor: 2, mobile: true });
     await eventually(() => browserJS('innerWidth === 700'), 'landscape viewport not applied');
     for (const selector of ['[data-mouse="0"]', '[data-mouse="2"]', '[data-wheel="120"]']) {

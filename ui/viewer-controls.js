@@ -44,6 +44,14 @@ export function cursorPoint(frame, view, cursor) {
     y: frame.stageHeight / 2 + view.y + (cursor.y - .5) * frame.height * view.zoom };
 }
 
+export function keepCursorVisible(frame, view, cursor) {
+  const point = cursorPoint(frame, view, cursor);
+  const insetX = Math.min(10, frame.stageWidth / 2), insetY = Math.min(10, frame.stageHeight / 2);
+  const x = point.x < 0 ? insetX : point.x > frame.stageWidth ? frame.stageWidth - insetX : point.x;
+  const y = point.y < 0 ? insetY : point.y > frame.stageHeight ? frame.stageHeight - insetY : point.y;
+  return x === point.x && y === point.y ? cursor : moveCursor(frame, view, cursor, point, { x, y });
+}
+
 export function mountControls(video, send) {
   const select = (id) => document.getElementById(id);
   const stage = select('stage'), tools = select('view-tools'), form = select('text-form');
@@ -60,6 +68,7 @@ export function mountControls(video, send) {
 
   function drawCursor(bounds = frame()) {
     if (bounds && padActive()) {
+      cursor = keepCursorVisible(bounds, view, cursor);
       const { x, y } = cursorPoint(bounds, view, cursor);
       marker.style.left = x + 'px';
       marker.style.top = y + 'px';

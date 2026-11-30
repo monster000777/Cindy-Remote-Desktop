@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { constrainView, cursorPoint, fitFrame, moveCursor, screenPoint, zoomView } from '../ui/viewer-controls.js';
+import { constrainView, cursorPoint, fitFrame, keepCursorVisible, moveCursor, screenPoint, zoomView } from '../ui/viewer-controls.js';
 
 const fitted = { zoom: 1, x: 0, y: 0 };
 const phone = fitFrame({ left: 8, top: 60, width: 320, height: 580 }, 1920, 1080);
@@ -45,4 +45,21 @@ test('touchpad applies deltas to the cursor and not the position of the finger',
   const after = cursorPoint(phone, zoomed, moveCursor(phone, zoomed, position, from, { x: 364, y: 736 }));
   assert.ok(Math.abs(after.x - before.x - 64) < 1e-8);
   assert.ok(Math.abs(after.y - before.y - 36) < 1e-8);
+});
+
+test('touchpad keeps a cropped cursor visible without moving points that are already in view', () => {
+  const position = { x: .5, y: .5 };
+  const zoomed = constrainView(phone, { zoom: 5, x: 500, y: -500 });
+  assert.equal(keepCursorVisible(phone, fitted, position), position);
+  assert.deepEqual(cursorPoint(phone, zoomed, keepCursorVisible(phone, zoomed, position)), { x: 310, y: 130 });
+
+  const landscape = fitFrame({ left: 0, top: 0, width: 800, height: 300 }, 1920, 1080);
+  const rotated = constrainView(landscape, zoomed);
+  const visible = cursorPoint(landscape, rotated, keepCursorVisible(landscape, rotated, position));
+  assert.ok(Math.abs(visible.x - 790) < 1e-8);
+  assert.ok(Math.abs(visible.y - 10) < 1e-8);
+  const farEdge = keepCursorVisible(landscape, rotated, { x: 0, y: 1 });
+  const opposite = cursorPoint(landscape, rotated, farEdge);
+  assert.ok(Math.abs(opposite.x - 10) < 1e-8);
+  assert.ok(Math.abs(opposite.y - 290) < 1e-8);
 });
